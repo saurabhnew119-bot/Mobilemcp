@@ -187,21 +187,9 @@ const waitFor = async (label, check) => {
 	fail(`Timed out after ${BOOT_TIMEOUT_MS / 1000}s waiting for ${label}. Raise it with --boot-timeout <seconds>.`);
 };
 
-// The emulator's qemu process starts netsimd.exe (network simulator), a
-// console program. If the emulator has no console of its own (a detached
-// spawn), Windows opens a new, visible terminal window for netsimd. So on
-// Windows the emulator is started through a hidden cmd with `start /b`: it
-// shares cmd's invisible console, which netsimd then inherits. Being a
-// grandchild, it also escapes Node's kill-on-exit job object and keeps
-// running after this script quits.
+// Start the emulator detached so it keeps running after this script quits.
 const startEmulator = args => {
-	const emu = IS_WIN
-		? spawn("cmd.exe", ["/d", "/s", "/c", `"start "" /b "${EMULATOR}" ${args.map(a => `"${a}"`).join(" ")}"`], {
-			stdio: "ignore",
-			windowsHide: true,
-			windowsVerbatimArguments: true,
-		})
-		: spawn(EMULATOR, args, { detached: true, stdio: "ignore" });
+	const emu = spawn(EMULATOR, args, { detached: true, stdio: "ignore" });
 	emu.on("error", err => fail(`Could not start the emulator: ${err.message}`));
 	emu.unref();
 };

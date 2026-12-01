@@ -2,7 +2,7 @@
 // Single-terminal log viewer for mobile-mcp + an Android app under test.
 //
 //   node scripts/dev-logs.mjs [--package com.mli.mspace] [--device emulator-5554]
-//                             [--port 3100] [--compact] [--full] [--headers]
+//                             [--port 3100] [--compact] [--full] [--no-headers]
 //                             [--all-logcat] [--no-server] [--no-color] [--no-clear]
 //                             [--grep <term>] [--log-file out.log]
 //                             [--slow <ms>] [--watch <api path or part of it>]
@@ -44,7 +44,9 @@ const PACKAGE = opt("package", "com.mli.mspace");
 const DEVICE = opt("device", "emulator-5554");
 const PORT = Number(opt("port", "3100"));
 const FULL = flag("full");
-const SHOW_HEADERS = flag("headers");
+// Request headers are part of the complete request, so they are shown unless
+// --no-headers is given (auth/key/token/cookie values are still redacted).
+const SHOW_HEADERS = !flag("no-headers");
 const ALL_LOGCAT = flag("all-logcat");
 const NO_SERVER = flag("no-server");
 const CLEAR_ON_RESTART = !flag("no-clear");
@@ -160,6 +162,7 @@ const redactHeaders = headers => {
 
 const statusColor = status => {
 	const n = Number(status);
+	if (/fail|error/i.test(String(status))) return red(String(status));
 	if (n >= 500) return red(String(status));
 	if (n >= 400) return yellow(String(status));
 	return green(String(status));
@@ -298,18 +301,32 @@ const handleMcpLine = raw => {
 };
 
 // ---------- APP side: logcat ----------
-const LOGCAT_RE = /^(\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ ([VDIWEF])\/([^(]+)\( *\d+\): ?(.*)$/;
-const RN_RE = /^(\d{1,2}:\d\d:\d\d [AP]M) \| (\w+) : (.*)$/;
+// Group 1 is the timestamp with milliseconds: every line of one multi-line
+// log message carries the same one, which is how message boundaries are found.
+const LOGCAT_RE = /^(\d\d-\d\d \d\d:\d\d:\d\d\.\d+) ([VDIWEF])\/([^(]+)\( *\d+\): ?(.*)$/;
+// The app's logger formats the time with toLocaleTimeString, which puts a
+// narrow no-break space (U+202F) before AM/PM, so match any whitespace there.
+const RN_RE = /^(\d{1,2}:\d\d:\d\d\s[AP]M)\s+\|\s+(\w+)\s+:\s?(.*)$/;
 const INTERESTING_TAGS = new Set(["ReactNativeJS", "System.err", "AndroidRuntime", "RNFBCrashlyticsInit", "ExpoModulesCore"]);
 
-let apiBlock = null; // message lines collected between API RESPONSE START/END
+// The app logs each API call as one message:
+//   "API RESPONSE START" ... "API RESPONSE END"  for calls that got a response
+//   "API ERROR START"    ... "API ERROR END"     for calls that threw
+const API_START_RE = /API (RESPONSE|ERROR) START/;
+const API_END_RE = /API (RESPONSE|ERROR) END/;
+// A block with no END after this long is printed anyway (Android cuts log
+// messages at about 4 KB, which can drop the END marker of a large response).
+const API_BLOCK_IDLE_MS = 1500;
+
+let apiBlock = null; // { kind: "RESPONSE" | "ERROR", lines: [] } while inside a block
+let apiBlockTimer = null;
 
 const parseApiBlock = lines => {
 	const fields = {};
 	let key = null;
 	for (const l of lines) {
 		const m = l.match(/^([A-Z]+)\s*:\s?(.*)$/);
-		if (m && /^(URL|METHOD|STATUS|DURATION|SCREEN|HEADERS|REQUEST|RESPONSE|ERROR)$/.test(m[1])) {
+		if (m && /^(URL|METHOD|STATUS|STATUSCODE|DURATION|SCREEN|HEADERS|REQUEST|RESPONSE|ERROR)$/.test(m[1])) {
 			key = m[1];
 			fields[key] = m[2];
 		} else if (key) {
@@ -392,8 +409,13 @@ const apiProblems = f => {
 	return { issue, slow, reasons };
 };
 
-const printApiBlock = lines => {
+const printApiBlock = (lines, kind = "RESPONSE", complete = true) => {
 	const f = parseApiBlock(lines);
+	if (kind === "ERROR") {
+		// an API ERROR block is always a failed call, even without an HTTP status
+		f.ERROR = f.ERROR ?? "request failed";
+	}
+
 	let path = f.URL ?? "";
 	let host = "";
 	try {
@@ -408,8 +430,18 @@ const printApiBlock = lines => {
 	const problems = apiProblems(f);
 	const tags = [problems.issue === "fail" ? TAG.fail() : "", problems.slow ? TAG.slow() : ""].filter(Boolean).join(" ");
 	const duration = (f.DURATION ?? "").trim();
-	const title = `${dim("+--")} ${tags ? tags + " " : ""}${bold(blue("APP API"))}  ${dim(now())}  ${bold(f.METHOD ?? "?")} ${path}   ${statusColor(status)} ${dim("-")} ${problems.slow ? bold(yellow(duration)) : duration}${f.SCREEN ? dim("   screen=" + f.SCREEN.trim()) : ""}`;
+	const label = kind === "ERROR" ? bold(red("APP API ERROR")) : bold(blue("APP API"));
+	const statusText = status || (f.STATUSCODE ?? "").trim();
+	const title = `${dim("+--")} ${tags ? tags + " " : ""}${label}  ${dim(now())}  ${bold(f.METHOD ?? "?")} ${path}   ${statusColor(statusText)} ${dim("-")} ${problems.slow ? bold(yellow(duration)) : duration}${f.SCREEN ? dim("   screen=" + f.SCREEN.trim()) : ""}`;
 	const body = problems.reasons.map(r => `${bold("problem ")} ${r}`);
+	if (!complete) {
+		body.push(`${bold("note    ")} ${yellow("the app's log message ended without API " + kind + " END; Android cuts log messages at about 4 KB, so the rest was not logged")}`);
+	}
+
+	if (f.STATUSCODE && status) {
+		body.push(`${dim("code    ")} ${f.STATUSCODE.trim()}`);
+	}
+
 	if (SHOW_HEADERS && f.HEADERS) {
 		for (const l of prettyOrCompact(typeof f.HEADERS === "object" ? redactHeaders(f.HEADERS) : f.HEADERS)) {
 			body.push(`${dim("headers ")} ${l}`);
@@ -437,6 +469,45 @@ const printApiBlock = lines => {
 
 const levelColor = { V: dim, D: dim, I: s => s, W: yellow, E: red, F: red };
 
+let rnMessage = null; // the last "h:mm:ss AM | LEVEL : ..." JS message, for its continuation lines
+
+const closeApiBlock = complete => {
+	clearTimeout(apiBlockTimer);
+	apiBlockTimer = null;
+	const block = apiBlock;
+	apiBlock = null;
+	if (block) {
+		printApiBlock(block.lines, block.kind, complete);
+	}
+};
+
+// Handles a ReactNativeJS line that starts, continues or ends an API block.
+// Returns true when the line was consumed.
+const handleApiBlockLine = (msg, time) => {
+	// A line from a different log message means the open block's message
+	// ended without its END marker: print what arrived instead of waiting.
+	if (apiBlock && apiBlock.time !== time) {
+		closeApiBlock(false);
+	}
+
+	const start = msg.match(API_START_RE);
+	if (start) {
+		rnMessage = null;
+		apiBlock = { kind: start[1], time, lines: [] };
+	} else if (!apiBlock) {
+		return false;
+	} else if (API_END_RE.test(msg)) {
+		closeApiBlock(true);
+		return true;
+	} else {
+		apiBlock.lines.push(msg);
+	}
+
+	clearTimeout(apiBlockTimer);
+	apiBlockTimer = setTimeout(() => closeApiBlock(false), API_BLOCK_IDLE_MS);
+	return true;
+};
+
 // Emulator / React Native chatter that never helps when reading app logs.
 // --all-logcat turns this filter off.
 const NOISE = [
@@ -449,6 +520,8 @@ const NOISE = [
 	/ViewManagerPropertyUpdater|nativeloader|jni_lib_merge|SoLoader|GraphicsEnvironment|ResourcesManager/,
 	/Accessing hidden (method|field)|Unable to open '.*\.dm'|Compiler allocated/,
 	/^Looper|Davey!|Skipped \d+ frames/,
+	// WebView compositor on the emulator: harmless, but logged at error level
+	/Frame latency is negative/,
 ];
 
 const isNoise = (tag, msg) => NOISE.some(re => re.test(msg) || re.test(tag));
@@ -476,8 +549,19 @@ const handleLogcatLine = raw => {
 		return;
 	}
 
-	const [, , level, tagRaw, msg] = m;
+	const [, time, level, tagRaw, msg] = m;
 	const tag = tagRaw.trim();
+
+	// API blocks first: every line of a request/response is kept, never
+	// dropped by the noise filter or mistaken for a stack frame.
+	if (tag === "ReactNativeJS" && handleApiBlockLine(msg, time)) {
+		return;
+	}
+
+	// a continuation line must come from the same log message (same timestamp)
+	if (rnMessage && rnMessage.time !== time) {
+		rnMessage = null;
+	}
 
 	const isFrame = /^\s*at [\w$.<>]+\(/.test(msg);
 	if (isFrame) {
@@ -495,28 +579,20 @@ const handleLogcatLine = raw => {
 	}
 
 	if (tag === "ReactNativeJS") {
-		if (/API RESPONSE START/.test(msg)) {
-			apiBlock = [];
-			return;
-		}
-
-		if (apiBlock) {
-			if (/API RESPONSE END/.test(msg)) {
-				printApiBlock(apiBlock);
-				apiBlock = null;
-			} else {
-				apiBlock.push(msg);
-			}
-
-			return;
-		}
-
 		const rn = msg.match(RN_RE);
 		if (rn) {
 			const [, , lvl, text] = rn;
 			const tone = /ERROR/i.test(lvl) ? red : /WARN/i.test(lvl) ? yellow : /DEBUG/i.test(lvl) ? dim : s => s;
 			const isError = /ERROR|FATAL/i.test(lvl);
-			out(`${isError ? TAG.error() + " " : ""}${bold(blue("APP"))}  ${dim(now())}  ${tone(lvl.padEnd(5))}  ${tone(text)}`, { issue: isError ? "error" : null });
+			rnMessage = { time, tone, issue: isError ? "error" : null, keepRest: /ERROR|FATAL|WARN/i.test(lvl) };
+			out(`${isError ? TAG.error() + " " : ""}${bold(blue("APP"))}  ${dim(now())}  ${tone(lvl.padEnd(5))}  ${tone(text)}`, { issue: rnMessage.issue });
+			return;
+		}
+
+		// Further lines of a multi-line error/warning (e.g. "TypeError: ...")
+		// belong to it and are always shown; other multi-line output needs --full.
+		if (rnMessage?.keepRest && msg.trim()) {
+			out(`${bold(blue("APP"))}  ${dim(now())}  ${dim("     ")}  ${rnMessage.tone(msg)}`, { issue: rnMessage.issue, related: true });
 			return;
 		}
 

@@ -197,7 +197,7 @@ children.push(
 	p([run("File: "), bold("scripts/dev-logs.mjs"), run(", run with "), bold("npm run dev:logs"), run(". It replaces three separate windows (server, server log file, adb logcat) with one feed.")]),
 	table(["Feature", "What you see"], [
 		["MCP blocks", "One block per tool call: tool name, arguments, the complete result, HTTP status and duration. Pass --compact to cut long results to 12 lines."],
-		["APP API blocks", "The app's own API logs parsed into method, path, status, duration, screen name, and the complete request and response bodies, pretty-printed. Headers are hidden unless you pass --headers, and then tokens are redacted."],
+		["APP API blocks", "The app's own API logs parsed into method, path, status, duration, screen name, and the complete request and response bodies, pretty-printed. Request headers are shown too, with Authorization, API keys, tokens and cookies redacted (--no-headers hides them). Failed calls (API ERROR blocks) are shown in full and tagged [FAIL]."],
 		["App log lines", "React Native INFO, DEBUG and ERROR lines, Java exceptions, crashes. Emulator chatter such as garbage-collection stats and graphics warnings is filtered out. Stack traces are collapsed to three frames."],
 		["Follows reruns", "When mSpace is killed and relaunched the viewer detects the new process, clears the screen and starts a fresh run. The log file copy keeps all runs."],
 		["Search", "Press / and type a term: only matching entries are shown, whole blocks stay together, matches are highlighted, and earlier entries are included. Esc clears it."],
@@ -221,7 +221,7 @@ children.push(
 		["--grep <term>", "Start with a search already applied."],
 		["--compact", "Shorten bodies to one line and long tool results to 12 lines, so more entries fit on screen."],
 		["--full", "Everything: no noise filter, all stack frames, complete bodies."],
-		["--headers", "Show request headers with Authorization and API keys redacted."],
+		["--no-headers", "Hide request headers (shown by default, with Authorization and API keys redacted)."],
 		["--all-logcat", "Show every logcat line from the app process."],
 		["--no-clear", "Keep logs from earlier runs on screen."],
 		["--no-server", "Do not start the server; only tail the app logs."],
@@ -352,7 +352,7 @@ children.push(
 		"npm run dev:logs                 server + app logs in one terminal",
 		"npm run dev:logs -- --grep login start with a search applied",
 		"npm run dev:logs -- --compact    shorter output, more entries per screen",
-		"npm run dev:logs -- --full --headers        everything, including noise",
+		"npm run dev:logs -- --full                  everything, including noise",
 	]),
 	h2("Example tool call with curl"),
 	...code([
